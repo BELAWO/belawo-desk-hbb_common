@@ -76,17 +76,20 @@ lazy_static::lazy_static! {
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
     pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
-    // BELAWO: the stock auto-updater would replace this branded build with stock RustDesk, so
-    // `allow-auto-update` is forced to "N" (overwrite settings are not changeable in the UI).
+    // BELAWO: auto-update is forced on (overwrite settings are not changeable in the UI). It is
+    // safe because the BELAWO updater (src/belawo_update.rs in belawo-desk) only installs files
+    // that match the manifest (size + SHA256) AND carry a valid Authenticode signature of
+    // "EDV-Service Center BELAWO GmbH"; unsigned builds/files never install anything.
     pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(HashMap::from([
-        ("allow-auto-update".to_owned(), "N".to_owned()),
+        ("allow-auto-update".to_owned(), "Y".to_owned()),
     ]));
     pub static ref DEFAULT_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref OVERWRITE_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref DEFAULT_LOCAL_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
-    // BELAWO: no update check against rustdesk.com / GitHub (see OVERWRITE_SETTINGS above).
+    // BELAWO: the update check is enabled; it queries only the BELAWO manifest, never
+    // rustdesk.com / GitHub rustdesk releases (see OVERWRITE_SETTINGS above).
     pub static ref OVERWRITE_LOCAL_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(HashMap::from([
-        ("enable-check-update".to_owned(), "N".to_owned()),
+        ("enable-check-update".to_owned(), "Y".to_owned()),
     ]));
     pub static ref HARD_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref BUILTIN_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
