@@ -113,8 +113,11 @@ const CHARS: &[char] = &[
     'm', 'n', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
 ];
 
-pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];
-pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
+// BELAWO: self-hosted rendezvous/relay server (hbbs 21116, hbbr 21117) and its public key.
+// The upstream public RustDesk server and key were removed on purpose, so the client can
+// never fall back to public RustDesk infrastructure.
+pub const RENDEZVOUS_SERVERS: &[&str] = &["desk.belawo.at"];
+pub const RS_PUB_KEY: &str = "F9sDW41zcGefuNueivYzOzr6n2SgZuq6MwxrURluneY=";
 
 pub const RENDEZVOUS_PORT: i32 = 21116;
 pub const RELAY_PORT: i32 = 21117;
