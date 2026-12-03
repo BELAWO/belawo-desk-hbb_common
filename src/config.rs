@@ -75,14 +75,14 @@ lazy_static::lazy_static! {
     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
-    pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
+    // BELAWO: security presets the customer may still change (see `belawo_default_settings`).
+    pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(belawo_default_settings());
     // BELAWO: auto-update is forced on (overwrite settings are not changeable in the UI). It is
     // safe because the BELAWO updater (src/belawo_update.rs in belawo-desk) only installs files
     // that match the manifest (size + SHA256) AND carry a valid Authenticode signature of
     // "EDV-Service Center BELAWO GmbH"; unsigned builds/files never install anything.
-    pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(HashMap::from([
-        ("allow-auto-update".to_owned(), "Y".to_owned()),
-    ]));
+    // See `belawo_overwrite_settings` for the full list of enforced options.
+    pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(belawo_overwrite_settings());
     pub static ref DEFAULT_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref OVERWRITE_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref DEFAULT_LOCAL_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
@@ -92,7 +92,84 @@ lazy_static::lazy_static! {
         ("enable-check-update".to_owned(), "Y".to_owned()),
     ]));
     pub static ref HARD_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
-    pub static ref BUILTIN_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
+    // BELAWO: the hide-* options are read through `get_builtin_option` (BUILTIN_SETTINGS only).
+    pub static ref BUILTIN_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(belawo_builtin_settings());
+}
+
+fn settings_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// BELAWO presets for customer PCs. Stored in `DEFAULT_SETTINGS`: the customer may change them in
+/// the UI (a changed value is stored in the user config and wins over the preset).
+///
+/// - `verification-method`: one-time password (spontaneous support) plus permanent password.
+/// - `temporary-password-length`: 8 digits instead of 6.
+/// - camera, port tunnel and remote printer are off. Everything else (keyboard, clipboard, file
+///   transfer, audio, restart, terminal, block input, recording ...) keeps the RustDesk default.
+/// - `approve-mode` is deliberately not set: unset already means "password OR click"
+///   (`password_security::approve_mode` -> `ApproveMode::Both`).
+///
+/// The key names are the `OPTION_*` constants in `libs/base/src/config/keys.rs`; `base` cannot be
+/// used here (it depends on this crate), `libs/base` has a test that pins these literals.
+pub fn belawo_default_settings() -> HashMap<String, String> {
+    settings_map(&[
+        ("verification-method", "use-both-passwords"),
+        ("temporary-password-length", "8"),
+        ("enable-camera", "N"),
+        ("enable-tunnel", "N"),
+        ("enable-remote-printer", "N"),
+    ])
+}
+
+/// BELAWO settings the customer cannot change (`OVERWRITE_SETTINGS`: they win over the user
+/// config and `Config::set_option` refuses to store them; the UI shows them as fixed).
+///
+/// - `allow-auto-update`: forced on. It is safe because the BELAWO updater (src/belawo_update.rs
+///   in belawo-desk) only installs files that match the manifest (size + SHA256) AND carry a valid
+///   Authenticode signature of "EDV-Service Center BELAWO GmbH"; unsigned builds/files never
+///   install anything.
+/// - `allow-remote-config-modification`, `enable-lan-discovery`, `direct-server`: off.
+/// - server lock (not in unit tests, which set these options themselves): an empty value pins
+///   `custom-rendezvous-server`, `relay-server`, `api-server` and `key` to the built-in BELAWO
+///   server (`RENDEZVOUS_SERVERS`, `RS_PUB_KEY`; empty means "use the built-in value"), so the
+///   server cannot be changed through any `Config::set_option` path (UI, `--option`, `--config`,
+///   install-time license import, remote config modification).
+pub fn belawo_overwrite_settings() -> HashMap<String, String> {
+    let mut settings = settings_map(&[
+        ("allow-auto-update", "Y"),
+        ("allow-remote-config-modification", "N"),
+        ("enable-lan-discovery", "N"),
+        (keys::OPTION_DIRECT_SERVER, "N"),
+    ]);
+    if !cfg!(test) {
+        settings.extend(belawo_server_lock_settings());
+    }
+    settings
+}
+
+/// See `belawo_overwrite_settings`: empty values that pin the server to the built-in one.
+pub fn belawo_server_lock_settings() -> HashMap<String, String> {
+    settings_map(&[
+        ("custom-rendezvous-server", ""),
+        (keys::OPTION_RELAY_SERVER, ""),
+        ("api-server", ""),
+        ("key", ""),
+    ])
+}
+
+/// BELAWO: hide the server, network, proxy and websocket settings in the UI. The security
+/// settings stay visible so the customer can restrict features or set a permanent password.
+pub fn belawo_builtin_settings() -> HashMap<String, String> {
+    settings_map(&[
+        ("hide-server-settings", "Y"),
+        ("hide-network-settings", "Y"),
+        ("hide-proxy-settings", "Y"),
+        ("hide-websocket-settings", "Y"),
+    ])
 }
 
 #[cfg(target_os = "android")]
@@ -3517,8 +3594,260 @@ mod tests {
         assert_eq!(cfg.salt, "new-salt");
     }
 
+    // The settings tests below mutate the process-wide settings maps, so they must not overlap.
+    static SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_settings() -> std::sync::MutexGuard<'static, ()> {
+        SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Back to the BELAWO presets. The server lock is not part of them under cfg(test) (other
+    /// tests, e.g. `test_check_ws`, set the server options themselves and run concurrently), so
+    /// it is checked separately on local maps.
+    fn reset_belawo_settings() {
+        *DEFAULT_SETTINGS.write().unwrap() = belawo_default_settings();
+        *OVERWRITE_SETTINGS.write().unwrap() = belawo_overwrite_settings();
+        *BUILTIN_SETTINGS.write().unwrap() = belawo_builtin_settings();
+    }
+
+    /// User-set options in the real user config; removed again when dropped.
+    struct UserOptions(Vec<String>);
+
+    impl UserOptions {
+        fn set(options: &[(&str, &str)]) -> Self {
+            let mut config = CONFIG2.write().unwrap();
+            for (k, v) in options {
+                config.options.insert(k.to_string(), v.to_string());
+            }
+            Self(options.iter().map(|(k, _)| k.to_string()).collect())
+        }
+    }
+
+    impl Drop for UserOptions {
+        fn drop(&mut self) {
+            let mut config = CONFIG2.write().unwrap();
+            for k in &self.0 {
+                config.options.remove(k);
+            }
+        }
+    }
+
+    fn builtin_option(k: &str) -> String {
+        BUILTIN_SETTINGS
+            .read()
+            .unwrap()
+            .get(k)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn belawo_defaults_are_effective_without_user_config() {
+        let _guard = lock_settings();
+        reset_belawo_settings();
+
+        assert_eq!(
+            Config::get_option("verification-method"),
+            "use-both-passwords"
+        );
+        assert!(crate::password_security::temporary_enabled());
+        assert!(crate::password_security::permanent_enabled());
+        assert_eq!(Config::get_option("temporary-password-length"), "8");
+        assert_eq!(crate::password_security::temporary_password_length(), 8);
+        for key in ["enable-camera", "enable-tunnel", "enable-remote-printer"] {
+            assert_eq!(Config::get_option(key), "N", "{key}");
+            assert!(!Config::get_bool_option(key), "{key}");
+        }
+        // Not set on purpose: unset means "password or click".
+        assert_eq!(Config::get_option("approve-mode"), "");
+        assert_eq!(
+            crate::password_security::approve_mode(),
+            crate::password_security::ApproveMode::Both
+        );
+        // Everything else stays on the RustDesk default (unset, i.e. enabled).
+        for key in [
+            "enable-keyboard",
+            "enable-clipboard",
+            "enable-file-transfer",
+            "enable-audio",
+            "enable-remote-restart",
+            "enable-terminal",
+            "enable-block-input",
+            "enable-record-session",
+        ] {
+            assert_eq!(Config::get_option(key), "", "{key}");
+            assert!(Config::get_bool_option(key), "{key}");
+        }
+        // The auto-update override is untouched.
+        assert_eq!(Config::get_option("allow-auto-update"), "Y");
+    }
+
+    #[test]
+    fn belawo_enforced_settings_are_effective_without_user_config() {
+        let _guard = lock_settings();
+        reset_belawo_settings();
+
+        for key in [
+            "allow-remote-config-modification",
+            "enable-lan-discovery",
+            keys::OPTION_DIRECT_SERVER,
+        ] {
+            assert_eq!(Config::get_option(key), "N", "{key}");
+            assert!(!Config::get_bool_option(key), "{key}");
+            assert!(
+                OVERWRITE_SETTINGS.read().unwrap().contains_key(key),
+                "{key}"
+            );
+        }
+        assert_eq!(Config::get_option("allow-auto-update"), "Y");
+        // The hide-* options are read from BUILTIN_SETTINGS only.
+        for key in [
+            "hide-server-settings",
+            "hide-network-settings",
+            "hide-proxy-settings",
+            "hide-websocket-settings",
+        ] {
+            assert_eq!(builtin_option(key), "Y", "{key}");
+            assert!(
+                !OVERWRITE_SETTINGS.read().unwrap().contains_key(key),
+                "{key}"
+            );
+        }
+        // The security settings stay visible.
+        assert_eq!(builtin_option("hide-security-settings"), "");
+        assert_eq!(builtin_option("hide-general-settings"), "");
+    }
+
+    #[test]
+    fn user_value_for_a_default_option_is_taken_over() {
+        let _guard = lock_settings();
+        reset_belawo_settings();
+        let _user = UserOptions::set(&[
+            ("enable-camera", "Y"),
+            ("enable-tunnel", "Y"),
+            ("enable-remote-printer", "Y"),
+            ("temporary-password-length", "10"),
+            ("verification-method", "use-permanent-password"),
+            ("approve-mode", "click"),
+        ]);
+
+        assert!(Config::get_bool_option("enable-camera"));
+        assert!(Config::get_bool_option("enable-tunnel"));
+        assert!(Config::get_bool_option("enable-remote-printer"));
+        assert_eq!(crate::password_security::temporary_password_length(), 10);
+        assert!(!crate::password_security::temporary_enabled());
+        assert!(crate::password_security::permanent_enabled());
+        assert_eq!(
+            crate::password_security::approve_mode(),
+            crate::password_security::ApproveMode::Click
+        );
+
+        // Such values can be stored; only a value equal to the preset is dropped (it falls back).
+        let mut stored = HashMap::from([
+            ("enable-camera".to_owned(), "Y".to_owned()),
+            ("enable-keyboard".to_owned(), "N".to_owned()),
+            ("temporary-password-length".to_owned(), "8".to_owned()),
+        ]);
+        Config::purify_options(&mut stored);
+        assert_eq!(stored.get("enable-camera").map(String::as_str), Some("Y"));
+        assert_eq!(stored.get("enable-keyboard").map(String::as_str), Some("N"));
+        assert_eq!(stored.get("temporary-password-length"), None);
+    }
+
+    #[test]
+    fn user_value_for_an_enforced_option_is_ignored() {
+        let _guard = lock_settings();
+        reset_belawo_settings();
+        let enforced = [
+            "allow-remote-config-modification",
+            "enable-lan-discovery",
+            keys::OPTION_DIRECT_SERVER,
+        ];
+        let _user = UserOptions::set(&[
+            ("allow-remote-config-modification", "Y"),
+            ("enable-lan-discovery", "Y"),
+            (keys::OPTION_DIRECT_SERVER, "Y"),
+            ("allow-auto-update", "N"),
+        ]);
+
+        for key in enforced {
+            assert_eq!(Config::get_option(key), "N", "{key}");
+            assert_eq!(Config::get_options()[key], "N", "{key}");
+            assert!(!Config::get_bool_option(key), "{key}");
+            assert!(
+                !is_option_can_save(&OVERWRITE_SETTINGS, key, &DEFAULT_SETTINGS, "Y"),
+                "{key}"
+            );
+        }
+        assert_eq!(Config::get_option("allow-auto-update"), "Y");
+
+        // None of them can be stored (UI, --option, --config, remote config all end up here).
+        let mut stored: HashMap<String, String> = enforced
+            .iter()
+            .map(|k| (k.to_string(), "Y".to_owned()))
+            .collect();
+        stored.insert("enable-camera".to_owned(), "Y".to_owned());
+        Config::purify_options(&mut stored);
+        assert_eq!(stored.len(), 1);
+        assert!(stored.contains_key("enable-camera"));
+    }
+
+    // The server lock is not active under cfg(test) (see `reset_belawo_settings`), so it is
+    // evaluated on local maps with the same lookup functions `Config::get_option` uses.
+    #[test]
+    fn server_lock_pins_the_server_options_to_the_built_in_values() {
+        let lock = belawo_server_lock_settings();
+        assert_eq!(lock.len(), 4);
+        for key in [
+            "custom-rendezvous-server",
+            "relay-server",
+            "api-server",
+            "key",
+        ] {
+            assert_eq!(lock.get(key).map(String::as_str), Some(""), "{key}");
+        }
+        let overwrite_without_lock = belawo_overwrite_settings();
+        assert!(lock.keys().all(|k| !overwrite_without_lock.contains_key(k)));
+
+        let mut overwrite = overwrite_without_lock;
+        overwrite.extend(lock);
+        let overwrite = RwLock::new(overwrite);
+        let defaults = RwLock::new(belawo_default_settings());
+        let user: HashMap<String, String> = [
+            ("custom-rendezvous-server", "evil.example.com"),
+            ("relay-server", "evil.example.com"),
+            ("api-server", "https://evil.example.com"),
+            ("key", "AAAA"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+        for key in [
+            "custom-rendezvous-server",
+            "relay-server",
+            "api-server",
+            "key",
+        ] {
+            // the empty value means "use the built-in server / key"
+            assert_eq!(
+                get_or(&overwrite, &user, &defaults, key).as_deref(),
+                Some(""),
+                "{key}"
+            );
+            assert!(
+                !is_option_can_save(&overwrite, key, &defaults, "evil"),
+                "{key}"
+            );
+        }
+        assert_eq!(RENDEZVOUS_SERVERS, &["desk.belawo.at"]);
+    }
+
     #[test]
     fn test_overwrite_settings() {
+        let _guard = lock_settings();
         DEFAULT_SETTINGS
             .write()
             .unwrap()
